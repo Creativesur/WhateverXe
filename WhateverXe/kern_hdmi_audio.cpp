@@ -15,7 +15,9 @@
 //  6 the framebuffer enables audio output for the transcoder but never writes
 //    an ELD;
 //  7 nothing selects the streaming converter on the pin or sends the DP audio
-//    InfoFrame when playback starts.
+//    InfoFrame when playback starts;
+//  8 the late codec's AppleHDAHDMI_DPDriver can get head events before it is
+//    started, and dereferences its still unset codec (step 6c).
 // Each step below follows what Linux i915/snd-hda-intel do for the same hardware.
 //
 // Known limitation: after the display is unplugged and replugged, the picture
@@ -44,6 +46,7 @@ WEX_HDA_STUB(handler,0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54
 WEX_HDA_STUB(edid,0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x38)
 WEX_HDA_STUB(cgstart,0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x28)
 WEX_HDA_STUB(engpstart,0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x58)
+WEX_HDA_STUB(dpmsg,0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x83,0xec,0x10)
 
 namespace {
 void publish(const char *key,const void *bytes,unsigned length) {
@@ -145,7 +148,9 @@ const uint8_t pro20[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x
 const uint8_t pro17_38[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x38};
 const uint8_t pro17_28[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x28};
 const uint8_t pro17_58[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x58};
+const uint8_t pro15_10[] {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x83,0xec,0x10};
 const HookSpec hookSpecs[] {
+ {"__ZN21AppleHDAHDMI_DPDriver7messageEjP9IOServicePv",pro15_10,sizeof(pro15_10),wexHdaStub_dpmsg,&wexHdaRet_dpmsg},
  {"__ZN18AppleHDAController23framebufferEventHandlerEPvP13IOFramebufferiS0_",pro20,sizeof(pro20),wexHdaStub_handler,&wexHdaRet_handler},
  {"__ZN18AppleHDAController19edidIsValidForAudioEP6OSDatai",pro17_38,sizeof(pro17_38),wexHdaStub_edid,&wexHdaRet_edid},
  {"__ZN20AppleHDACodecGeneric5startEP9IOService",pro17_28,sizeof(pro17_28),wexHdaStub_cgstart,&wexHdaRet_cgstart},
@@ -174,12 +179,19 @@ bool hookAddress(KernelPatcher &patcher,size_t index,mach_vm_address_t address,s
 
 // ---- Codec commands through AppleHDAController::executeCodecCommand ---------
 mach_vm_address_t execCmdFn;
-IOService *findChildByClass(IOService *parent,const char *cls) {
+uint32_t codecCad=0xFF; // link address of the codec the last command went to
+// The Intel display codec among the controller's codecs. Not simply the first
+// IOHDACodecDevice: on the NUC 13 Pro the Realtek ALC256 sits at address 0 and the
+// display codec (0x8086281F) at 2, and the registry lists the ALC256 first. No
+// Intel codec => no command at all, never one sent to the analog codec.
+IOService *findIntelCodec(IOService *controller) {
  IOService *found=nullptr;
- if(auto it=parent->getChildIterator(gIOServicePlane)) {
+ if(auto it=controller->getChildIterator(gIOServicePlane)) {
   while(auto o=it->getNextObject()) {
    auto svc=OSDynamicCast(IOService,o);
-   if(svc && svc->getMetaClass() && !strcmp(svc->getMetaClass()->getClassName(),cls)) {found=svc;break;}
+   if(!svc || !svc->getMetaClass() || strcmp(svc->getMetaClass()->getClassName(),"IOHDACodecDevice"))continue;
+   auto vendor=OSDynamicCast(OSNumber,svc->getProperty("IOHDACodecVendorID"));
+   if(vendor && (vendor->unsigned32BitValue()>>16)==0x8086) {found=svc;break;}
   }
   it->release();
  }
@@ -195,9 +207,10 @@ bool codecCommand(uint32_t nid,uint32_t verb,uint32_t payload,uint32_t &resp) {
  }
  if(!controller)return false;
  bool ok=false;
- if(auto device=findChildByClass(controller,"IOHDACodecDevice")) {
+ if(auto device=findIntelCodec(controller)) {
   uint32_t cad=2;
   if(auto n=OSDynamicCast(OSNumber,device->getProperty("IOHDACodecAddress")))cad=n->unsigned32BitValue()&0xF;
+  codecCad=cad;
   using Exec=IOReturn (*)(IOService *,IOService *,uint32_t,uint32_t *);
   ok=reinterpret_cast<Exec>(execCmdFn)(controller,device,(cad<<28)|((nid&0xFF)<<20)|((verb&0xFFF)<<8)|(payload&0xFF),&resp)==kIOReturnSuccess;
  }
@@ -231,6 +244,7 @@ void probeCodec() {
  if(!execCmdFn) {codecTable[0]=2;return;}
  codecGet(0,0xF00,0x04,codecTable[2]);
  if(!codecGet(1,0xF00,0x04,codecTable[3])) {codecTable[0]=3;return;} // no controller, codec or answer
+ codecTable[1]=codecCad;
  codecGet(2,0xF81,0,codecTable[4]);
  const uint32_t start=(codecTable[3]>>16)&0xFF,count=codecTable[3]&0xFF;
  if(codecTable[3]!=0xFFFFFFFF)
@@ -292,11 +306,50 @@ bool wrapCanDiscover(void *fg) {
 // 9 pins (0x04/06/08/0A-0F); the generic discovery walker rejects that topology.
 // Apple's Intel classes build a fixed {pin, converter} map in the same nesting the
 // walker produces: paths[ set[ alt[ path[ {NodeID=pin}, {NodeID=cvt} ] ] ] ].
-// Build it from the widget table: framebuffer-advertised pins first, then the
-// Type-C pins 0x0A-0x0D (Linux TGL map; external displays on these laptops),
-// then the rest, one distinct converter per pin.
+// Build it from the widget table: pins of the DDIs that drive a transcoder now,
+// then framebuffer-advertised pins, then the Type-C pins 0x0A-0x0D (Linux TGL map;
+// external displays on these laptops), then the rest, one distinct converter per pin.
+// The codec starts before any framebuffer event, when audio-codec-info is not yet
+// usable; with 4 converters for 9 pins, a native HDMI port (NUC 13 Pro: DDI B, pin
+// 0x06) would otherwise get no path. Transcoders A-D only: eDP uses its own.
 // WEXHDMIAudioPathMap: {used, generic ret, pairs, pin0, cvt0, ..., pin3, cvt3}.
-uint32_t pathRec[11];
+// WEXHDMIAudioActivePins: {count, pin per transcoder A-D (0 none), TRANS_DDI_FUNC_CTL A-D}.
+uint32_t pathRec[11],activeRec[9];
+constexpr uint8_t ddiPortPin[9] {0x04,0x06,0x08,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F}; // TGL+ port select - 1
+uint32_t pinOfDDI(uint32_t ddi) {
+ const uint32_t select=(ddi>>27)&0xF; // TGL+ TRANS_DDI_PORT_SELECT = port + 1
+ return (ddi>>31) && select && select<=9 ? ddiPortPin[select-1] : 0;
+}
+void activeDDIPins() {
+ struct Publish {~Publish(){publish("WEXHDMIAudioActivePins",activeRec,sizeof(activeRec));}} done;
+ auto readActive=[&](volatile uint8_t *mmio) {
+  for(uint32_t t=0;t<4;t++) {
+   const uint32_t ddi=*reinterpret_cast<volatile uint32_t *>(mmio+0x60400+0x1000*t);
+   activeRec[5+t]=ddi;activeRec[1+t]=ddi==UINT32_MAX ? 0 : pinOfDDI(ddi);
+   if(activeRec[1+t])activeRec[0]++;
+  }
+ };
+ // AppleHDA's codec usually starts before the framebuffer driver (no
+ // AppleIntelFramebuffer yet): use the GPU mapping kept by the codec wake (step 1).
+ if(wakeBase) {readActive(wakeBase);return;}
+ IOPCIDevice *pci=nullptr;
+ if(auto match=IOService::serviceMatching("AppleIntelFramebuffer")) {
+  if(auto it=IOService::getMatchingServices(match)) {
+   if(auto fb=OSDynamicCast(IOService,it->getNextObject()))
+    for(IOService *p=fb;p && !pci;p=p->getProvider())pci=OSDynamicCast(IOPCIDevice,p);
+   if(pci)pci->retain();
+   it->release();
+  }
+  match->release();
+ }
+ if(!pci)return;
+ if(auto map=pci->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache)) {
+  if(map->getLength()>=0x70000 && map->getVirtualAddress())
+   readActive(reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()));
+  map->release();
+ }
+ pci->release();
+}
 OSArray *buildIntelPathMap() {
  if(codecTable[0]!=1)return nullptr;
  uint32_t cvts[8],pins[16],ncvt=0,npin=0;
@@ -310,6 +363,8 @@ OSArray *buildIntelPathMap() {
  if(!ncvt || !npin)return nullptr;
  uint32_t order[16],n=0;
  auto add=[&](uint32_t pin){for(uint32_t i=0;i<n;i++)if(order[i]==pin)return;for(uint32_t i=0;i<npin;i++)if(pins[i]==pin && n<16){order[n++]=pin;return;}};
+ activeDDIPins();
+ for(uint32_t t=0;t<4;t++)if(activeRec[1+t])add(activeRec[1+t]);
  if(auto match=IOService::serviceMatching("AppleIntelFramebuffer")) {
   if(auto it=IOService::getMatchingServices(match)) {
    while(auto o=it->getNextObject())
@@ -481,11 +536,9 @@ void fixAudioCodecInfo(IOService *fb) {
  }
  pinRec[0]++;pinRec[2]=pipe;pinRec[3]=ddi;
  struct Publish {~Publish(){publish("WEXHDMIAudioPin",pinRec,sizeof(pinRec));}} done;
- const uint32_t select=(ddi>>27)&0xF; // TGL+ TRANS_DDI_PORT_SELECT = port + 1
- if(!(ddi>>31) || !select || select>9)return;
- static constexpr uint8_t portPin[9] {0x04,0x06,0x08,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F};
- const uint8_t pin=portPin[select-1];
- pinRec[4]=select-1;pinRec[5]=pin;pinRec[6]=aci[2];
+ const uint8_t pin=static_cast<uint8_t>(pinOfDDI(ddi));
+ if(!pin)return;
+ pinRec[4]=((ddi>>27)&0xF)-1;pinRec[5]=pin;pinRec[6]=aci[2];
  if(aci[2]!=pin) {aci[2]=pin;fb->setProperty("audio-codec-info",aci,4);pinRec[1]++;}
 }
 
@@ -499,6 +552,72 @@ void fixAudioCodecInfo(IOService *fb) {
 uint8_t edidCopy[256];
 uint32_t edidLen,eldRec[8];
 mach_vm_address_t orgEdidValid,orgFBEvent;
+// Last display-mode change seen (step 6d replays it): handler arguments and info==NULL.
+void *kickSelf,*kickRef;
+IOService *kickFb;
+bool kickInfoNull;
+uint32_t dpBoundEvents; // head events that reached a started display codec driver
+
+// ---- 6b. Native HDMI (NUC 13 Pro: HDMI on combo DDI B) -----------------------
+// The steps above were written for DP over Type-C. On a native HDMI port Linux
+// marks the ELD connection type as HDMI, sends the HDMI (not DP) audio InfoFrame
+// and programs AUD_CONFIG for the TMDS clock (hsw_hdmi_audio_config_update):
+// pixel clock field, N for the 296.7/297/593.4/594 MHz rows of the 24 bpp table,
+// and hardware CTS. The transcoder, its connection type and clock are taken when
+// the ELD is written and reused at playback start.
+// WEXHDMIAudioAudCfg: {calls, transcoder, TRANS_DDI_FUNC_CTL, hdmi, clock kHz, rate,
+//  N, AUD_CONFIG before, after, AUD_M_CTS_ENABLE before, after, clock code}.
+IOPCIDevice *audioGPU;
+int32_t audioTrans=-1;
+bool audioHDMI;
+uint32_t audioDDI,audioClockKHz,audCfgRec[12];
+inline volatile uint32_t &mmio32(volatile uint8_t *b,uint32_t o) {return *reinterpret_cast<volatile uint32_t *>(b+o);}
+uint32_t hdmiPixelClockCode(uint32_t khz) {
+ static constexpr uint32_t clocks[] {25175,25200,27000,27027,54000,54054,74176,74250,148352,148500,296703,297000,593407,594000};
+ for(uint32_t i=0;i<arrsize(clocks);i++)if(clocks[i]==khz)return i;
+ return 1; // Linux falls back to the 25.2 MHz setting
+}
+uint32_t hdmiAudioN(uint32_t rate,uint32_t khz) {
+ struct NEntry {uint32_t rate,khz,n;};
+ static constexpr NEntry table[] { // hdmi_aud_ncts_24bpp
+  {32000,296703,5824},{32000,297000,3072},{32000,593407,5824},{32000,594000,3072},
+  {44100,296703,4459},{44100,297000,4704},{44100,593407,8918},{44100,594000,9408},
+  {88200,296703,8918},{88200,297000,9408},{88200,593407,17836},{88200,594000,18816},
+  {176400,296703,17836},{176400,297000,18816},{176400,593407,35672},{176400,594000,37632},
+  {48000,296703,5824},{48000,297000,5120},{48000,593407,5824},{48000,594000,6144},
+  {96000,296703,11648},{96000,297000,10240},{96000,593407,11648},{96000,594000,12288},
+  {192000,296703,23296},{192000,297000,20480},{192000,593407,23296},{192000,594000,24576}};
+ for(auto &e:table)if(e.rate==rate && e.khz==khz)return e.n;
+ return 0; // automatic N
+}
+void programHdmiAudioConfig(volatile uint8_t *b,uint32_t t,uint32_t rate) {
+ const uint32_t cfgOff=0x65000+0x100*t,mctsOff=0x65028+0x100*t;
+ audCfgRec[0]++;audCfgRec[1]=t;audCfgRec[2]=audioDDI;audCfgRec[3]=audioHDMI;audCfgRec[4]=audioClockKHz;audCfgRec[5]=rate;
+ struct Publish {~Publish(){publish("WEXHDMIAudioAudCfg",audCfgRec,sizeof(audCfgRec));}} done;
+ uint32_t cfg=mmio32(b,cfgOff);audCfgRec[7]=cfg;
+ if(cfg==UINT32_MAX)return;
+ const uint32_t code=hdmiPixelClockCode(audioClockKHz),n=hdmiAudioN(rate,audioClockKHz);
+ cfg&=~((1U<<29)|(1U<<28)|(0xFU<<16));            // N_VALUE_INDEX (DP), N_PROG_ENABLE, pixel clock
+ cfg|=code<<16;
+ if(n) {cfg&=~((0xFFU<<20)|(0xFFFU<<4));cfg|=(((n>>12)&0xFFU)<<20)|((n&0xFFFU)<<4)|(1U<<28);}
+ mmio32(b,cfgOff)=cfg;
+ uint32_t mcts=mmio32(b,mctsOff);audCfgRec[9]=mcts;
+ mcts&=~((1U<<20)|(1U<<21));                      // hardware CTS
+ mmio32(b,mctsOff)=mcts;
+ audCfgRec[6]=n;audCfgRec[8]=mmio32(b,cfgOff);audCfgRec[10]=mmio32(b,mctsOff);audCfgRec[11]=code;
+}
+// A00 stream format: bit 14 base (44.1 kHz), bits 13:11 multiplier-1, bits 10:8 divisor-1.
+uint32_t formatRate(uint32_t fmt) {
+ const uint32_t base=(fmt>>14)&1 ? 44100 : 48000;
+ return base*(((fmt>>11)&7)+1)/(((fmt>>8)&7)+1);
+}
+void noteAudioTranscoder(IOService *fb,IOPCIDevice *pci,volatile uint8_t *b,uint32_t t,uint32_t ddi,bool hdmi) {
+ audioTrans=static_cast<int32_t>(t);audioDDI=ddi;audioHDMI=hdmi;
+ if(auto clock=OSDynamicCast(OSNumber,fb->getProperty("IOFBCurrentPixelClock")))
+  audioClockKHz=static_cast<uint32_t>(clock->unsigned64BitValue()/1000);
+ if(!audioGPU && pci) {pci->retain();audioGPU=pci;}
+ if(hdmi)programHdmiAudioConfig(b,t,0); // modeset: clock field only, as Linux with no rate yet
+}
 uint32_t buildEld(uint8_t *eld,uint32_t cap,uint32_t &sads) {
  sads=0;
  if(edidLen<256 || cap<84)return 0;
@@ -553,6 +672,12 @@ void writeEld(IOService *fb) {
    for(uint32_t t=0;t<4;t++) {
     const uint32_t outEnable=1U<<(4*t+2),eldValid=1U<<(4*t);
     if(!(vld&outEnable) || (vld&eldValid))continue;
+    // Connection type from TRANS_DDI_FUNC_CTL mode select (0 HDMI, 2/3 DP); ELD byte 5 bits 3:2.
+    const uint32_t ddi=reg(0x60400+0x1000*t);
+    const bool hdmi=(ddi>>31) && ((ddi>>24)&7)==0;
+    eld[5]=static_cast<uint8_t>((sads<<4)|((hdmi ? 0U : 1U)<<2));
+    eldRec[6]=hdmi ? 0 : 1;
+    noteAudioTranscoder(fb,pci,b,t,ddi,hdmi);
     reg(0x650B4+0x100*t)=reg(0x650B4+0x100*t)&~(0x1FU<<5);   // reset ELD write address
     for(uint32_t i=0;i<len/4;i++){uint32_t d;memcpy(&d,eld+i*4,4);reg(0x65050+0x100*t)=d;}
     reg(0x650C0)=reg(0x650C0)|eldValid;
@@ -570,12 +695,182 @@ bool wrapEdidValid(void *self,OSData *edid,int arg) {
 }
 // Event 2 is the display-mode change on which AppleHDA evaluates the head.
 IOReturn wrapFBEvent(void *self,void *ref,IOService *fb,int event,void *info) {
- if(event==2)assertAllPins();
+ if(event==2) {
+  if(fb && fb!=kickFb) {fb->retain();if(kickFb)kickFb->release();kickFb=fb;}
+  kickSelf=self;kickRef=ref;kickInfoNull=!info;
+  assertAllPins();
+ }
  fixAudioCodecInfo(fb);
  if(event==2)writeEld(fb); // before AppleHDA evaluates pin sense / ELD
  const auto ret=FunctionCast(wrapFBEvent,orgFBEvent)(self,ref,fb,event,info);
  if(event==2)writeEld(fb); // output enable may only be set during the handler; no-op once ELD-valid
  return ret;
+}
+
+// ---- 6c. Head events before the display codec's driver has started -----------
+// AppleHDAController::framebufferEventHandler sends the head events (message types
+// 0xE03F8003-0xE03F800E; argument: the head's HDAGFXHeadAssociationStruct, kept in
+// the codec object at +0xF08) to every client of the display codec. The codec only
+// appears after the wake of step 1, so its AppleHDAHDMI_DPDriver can be attached,
+// but not yet started, when WindowServer sets the first mode. message() then runs
+// handleValidEDIDAction, which calls through the codec that AppleHDADriver::start
+// stores at this+0x158: still NULL, page fault in WindowServer (NUC 13 Pro, native
+// HDMI). Hold those events until start has bound the codec, then deliver them in
+// order from a thread call (every 500 ms, for up to 30 s).
+// WEXHDMIAudioDPMsg: {calls, held, delivered later, dropped (queue full, driver
+//  inactive or timeout), last type, last held type, guard (1 hooked | 5 codec field
+//  not at 0x158 | 6 no lock or thread call | 7 hook failed), timer ticks}.
+constexpr uint32_t dpCodecField=0x158;
+// handleValidEDIDAction+0x39 in AppleHDA 600.2: movq 0x158(%rbx),%rdi
+constexpr uint8_t dpCodecLoad[] {0x48,0x8B,0xBB,0x58,0x01,0x00,0x00};
+mach_vm_address_t orgDPMessage;
+uint32_t dpMsgRec[8];
+struct HeldMessage {IOService *driver;uint32_t type;IOService *provider;void *arg;};
+HeldMessage heldMessages[8];
+uint32_t heldCount;
+IOLock *heldLock;
+thread_call_t heldCall;
+bool dpBound(IOService *driver) {return *reinterpret_cast<void *const *>(reinterpret_cast<const uint8_t *>(driver)+dpCodecField)!=nullptr;}
+bool dpHeadEvent(uint32_t type) {return type-0xE03F8003U<=0xBU;}
+IOReturn wrapDPMessage(IOService *self,uint32_t type,IOService *provider,void *arg);
+// Deliver the held events whose driver is now bound (only that driver's when one is
+// given) and drop those of inactive drivers. Returns whether events remain held.
+bool deliverHeld(IOService *only) {
+ HeldMessage ready[arrsize(heldMessages)];uint32_t n=0;
+ IOLockLock(heldLock);
+ uint32_t keep=0;
+ for(uint32_t i=0;i<heldCount;i++) {
+  const auto &m=heldMessages[i];
+  if((!only || m.driver==only) && (dpBound(m.driver) || m.driver->isInactive()))ready[n++]=m;
+  else heldMessages[keep++]=m;
+ }
+ heldCount=keep;
+ const bool left=keep!=0;
+ IOLockUnlock(heldLock);
+ for(uint32_t i=0;i<n;i++) {
+  const auto &m=ready[i];
+  if(!m.driver->isInactive() && dpBound(m.driver)) {FunctionCast(wrapDPMessage,orgDPMessage)(m.driver,m.type,m.provider,m.arg);dpMsgRec[2]++;dpBoundEvents++;}
+  else dpMsgRec[3]++;
+  m.provider->release();m.driver->release();
+ }
+ if(n)publish("WEXHDMIAudioDPMsg",dpMsgRec,sizeof(dpMsgRec));
+ return left;
+}
+void scheduleHeld() {
+ uint64_t deadline;clock_interval_to_deadline(500,1000*1000,&deadline);
+ thread_call_enter_delayed(heldCall,deadline);
+}
+void heldTick(thread_call_param_t,thread_call_param_t) {
+ dpMsgRec[7]++;
+ bool left=deliverHeld(nullptr);
+ if(left && dpMsgRec[7]>=60) {
+  HeldMessage drop[arrsize(heldMessages)];
+  IOLockLock(heldLock);
+  const uint32_t n=heldCount;memcpy(drop,heldMessages,n*sizeof(HeldMessage));heldCount=0;
+  IOLockUnlock(heldLock);
+  for(uint32_t i=0;i<n;i++){drop[i].provider->release();drop[i].driver->release();dpMsgRec[3]++;}
+  left=false;
+ }
+ publish("WEXHDMIAudioDPMsg",dpMsgRec,sizeof(dpMsgRec));
+ if(left)scheduleHeld();
+}
+IOReturn wrapDPMessage(IOService *self,uint32_t type,IOService *provider,void *arg) {
+ dpMsgRec[0]++;dpMsgRec[4]=type;
+ if(heldLock && dpHeadEvent(type)) {
+  if(!dpBound(self)) {
+   bool queued=false,first=false;
+   if(provider && !self->isInactive()) {
+    IOLockLock(heldLock);
+    if(heldCount<arrsize(heldMessages)) {
+     self->retain();provider->retain();
+     heldMessages[heldCount++]={self,type,provider,arg};
+     queued=true;first=heldCount==1;
+    }
+    IOLockUnlock(heldLock);
+   }
+   if(queued) {dpMsgRec[1]++;dpMsgRec[5]=type;}
+   else dpMsgRec[3]++;
+   if(first) {dpMsgRec[7]=0;scheduleHeld();}
+   publish("WEXHDMIAudioDPMsg",dpMsgRec,sizeof(dpMsgRec));
+   return kIOReturnSuccess;
+  }
+  if(heldCount)deliverHeld(self); // earlier held events of this driver go first
+  dpBoundEvents++;
+ }
+ return FunctionCast(wrapDPMessage,orgDPMessage)(self,type,provider,arg);
+}
+bool installDPGuard(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ struct Publish {~Publish(){publish("WEXHDMIAudioDPMsg",dpMsgRec,sizeof(dpMsgRec));}} done;
+ const auto action=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN21AppleHDAHDMI_DPDriver21handleValidEDIDActionEP27HDAGFXHeadAssociationStruct",address,size);
+ patcher.clearError();
+ if(!action || memcmp(reinterpret_cast<const void *>(action+0x39),dpCodecLoad,sizeof(dpCodecLoad))) {dpMsgRec[6]=5;return false;}
+ heldLock=IOLockAlloc();heldCall=thread_call_allocate(heldTick,nullptr);
+ if(!heldLock || !heldCall) {dpMsgRec[6]=6;return false;}
+ const bool ok=hookAddress(patcher,index,address,size,"__ZN21AppleHDAHDMI_DPDriver7messageEjP9IOServicePv",reinterpret_cast<void *>(wrapDPMessage),orgDPMessage);
+ dpMsgRec[6]=ok ? 1 : 7;
+ return ok;
+}
+
+// ---- 6d. Head state for a display codec driver that started late -------------
+// The display codec's AppleHDAHDMI_DPDriver can finish starting after the last
+// display-mode change of the boot (NUC 13 Pro), so no head event ever tells it a
+// sink is there and it builds no output. Once a started driver exists and none has
+// had a head event, replay the last display-mode change (event 2, only if its info
+// was NULL) once through AppleHDAController::framebufferEventGate, the handler
+// IOFramebuffer itself notifies. Checked every second for up to 120 s.
+// WEXHDMIAudioKick: {status (1 replayed | 2 not needed | 3 no gate | 4 no event
+//  to replay | 5 no started driver in time), ticks, gate result, head events}.
+mach_vm_address_t fbGate;
+thread_call_t kickCall;
+uint32_t kickRec[4];
+IOService *findBoundDPDriver() {
+ IOService *found=nullptr;
+ auto match=IOService::serviceMatching("AppleHDAController");
+ if(!match)return nullptr;
+ if(auto it=IOService::getMatchingServices(match)) {
+  while(!found)
+   if(auto controller=OSDynamicCast(IOService,it->getNextObject())) {
+    auto device=findIntelCodec(controller);
+    if(!device)continue;
+    if(auto walk=IORegistryIterator::iterateOver(device,gIOServicePlane,kIORegistryIterateRecursively)) {
+     while(auto entry=walk->getNextObject()) {
+      auto svc=OSDynamicCast(IOService,entry);
+      if(svc && svc->getMetaClass() && !strcmp(svc->getMetaClass()->getClassName(),"AppleHDAHDMI_DPDriver") &&
+         !svc->isInactive() && dpBound(svc)) {found=svc;found->retain();break;}
+     }
+     walk->release();
+    }
+   } else break;
+  it->release();
+ }
+ match->release();
+ return found;
+}
+void kickTick(thread_call_param_t,thread_call_param_t) {
+ kickRec[1]++;kickRec[3]=dpBoundEvents;
+ struct Publish {~Publish(){publish("WEXHDMIAudioKick",kickRec,sizeof(kickRec));}} done;
+ if(dpBoundEvents) {kickRec[0]=2;return;}
+ if(!fbGate) {kickRec[0]=3;return;}
+ if(auto driver=findBoundDPDriver()) {
+  driver->release();
+  if(kickSelf && kickFb && kickInfoNull) {
+   using Gate=IOReturn (*)(void *,void *,IOService *,int,void *);
+   kickRec[2]=static_cast<uint32_t>(reinterpret_cast<Gate>(fbGate)(kickSelf,kickRef,kickFb,2,nullptr));
+   kickRec[0]=1;kickRec[3]=dpBoundEvents;
+   return;
+  }
+  kickRec[0]=4; // started driver, no display-mode change seen yet: keep waiting
+ }
+ if(kickRec[1]>=120) {if(kickRec[0]!=4)kickRec[0]=5;return;}
+ uint64_t deadline;clock_interval_to_deadline(1,NSEC_PER_SEC,&deadline);
+ thread_call_enter_delayed(kickCall,deadline);
+}
+void startKick() {
+ if(kickCall)return;
+ kickCall=thread_call_allocate(kickTick,nullptr);
+ if(!kickCall)return;
+ uint64_t deadline;clock_interval_to_deadline(1,NSEC_PER_SEC,&deadline);
+ thread_call_enter_delayed(kickCall,deadline);
 }
 
 // ---- 7. Stream binding at playback start ------------------------------------
@@ -594,7 +889,9 @@ void bindStreamingPin() {
  for(auto c:cvts) {uint32_t sc=0;if(codecGet(c,0xF06,0,sc) && (sc>>4)&0xF){cvt=c;break;}}
  if(!cvt) {routeRec[7]=2;return;}
  uint32_t pin=0;
- for(uint32_t p=0x0A;p<=0x0D;p++) {uint32_t sense=0;if(codecGet(p,0xF09,0,sense) && (sense>>31) && ((sense>>30)&1)){pin=p;break;}}
+ // Every Gen12 port pin (Linux TGL map), not only the Type-C ones: native HDMI on DDI B is 0x06.
+ static constexpr uint32_t portPins[] {0x04,0x06,0x08,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F};
+ for(auto p:portPins) {uint32_t sense=0;if(codecGet(p,0xF09,0,sense) && (sense>>31) && ((sense>>30)&1)){pin=p;break;}}
  if(!pin) {routeRec[1]=0;routeRec[2]=cvt;routeRec[7]=3;return;}
  uint32_t len=0,list=0,index=0xFF;
  codecGet(pin,0xF00,0x0E,len);codecGet(pin,0xF02,0,list);
@@ -612,12 +909,32 @@ void bindStreamingPin() {
  codecSet(cvt,0x72D,(chans-1)&0xFF);
  codecGet(cvt,0xF2D,0,routeRec[10]);
  for(uint32_t ch=0;ch<chans && ch<8;ch++)codecSet(pin,0x734,(ch<<4)|ch);
- // DP audio InfoFrame: type 0x84, length 0x1B, version 0x11<<2, CC = channels-1, CA 0.
- const uint8_t ai[11] {0x84,0x1B,0x44,static_cast<uint8_t>(chans-1),0,0,0,0,0,0,0};
- codecSet(pin,0x730,0x00);codecSet(pin,0x732,0x00);
- codecSet(pin,0x730,0x00);
- for(auto byte:ai)codecSet(pin,0x731,byte);
- codecSet(pin,0x730,0x00);codecSet(pin,0x732,0xC0);
+ // Linux hdmi_stop_infoframe_trans / hdmi_fill_audio_infoframe / hdmi_start_infoframe_trans.
+ auto sendInfoFrame=[&](const uint8_t *ai,size_t n) {
+  codecSet(pin,0x730,0x00);codecSet(pin,0x732,0x00);
+  codecSet(pin,0x730,0x00);
+  for(size_t i=0;i<n;i++)codecSet(pin,0x731,ai[i]);
+  codecSet(pin,0x730,0x00);codecSet(pin,0x732,0xC0);
+ };
+ if(audioHDMI) {
+  // HDMI audio InfoFrame (CEA-861): type 0x84, version 1, length 10, checksum, CC = channels-1, CA 0.
+  uint8_t ai[9] {0x84,0x01,0x0A,0,static_cast<uint8_t>(chans-1),0,0,0,0};
+  uint8_t sum=0;for(auto byte:ai)sum=static_cast<uint8_t>(sum+byte);
+  ai[3]=static_cast<uint8_t>(0x100-sum);
+  sendInfoFrame(ai,sizeof(ai));
+  // AUD_CONFIG N for this stream's rate (Linux i915_audio_component_sync_audio_rate).
+  if(audioGPU && audioTrans>=0)
+   if(auto map=audioGPU->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache)) {
+    if(map->getLength()>=0x70000 && map->getVirtualAddress())
+     programHdmiAudioConfig(reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()),
+      static_cast<uint32_t>(audioTrans),formatRate(fmt));
+    map->release();
+   }
+ } else {
+  // DP audio InfoFrame: type 0x84, length 0x1B, version 0x11<<2, CC = channels-1, CA 0.
+  const uint8_t ai[11] {0x84,0x1B,0x44,static_cast<uint8_t>(chans-1),0,0,0,0,0,0,0};
+  sendInfoFrame(ai,sizeof(ai));
+ }
  codecGet(pin,0xF32,0,routeRec[11]);
  routeRec[12]=chans;
  routeRec[7]=1;
@@ -667,6 +984,8 @@ bool WEXHDMIAudio::processController(KernelPatcher &patcher,size_t index,mach_vm
  bool ok=execCmdFn!=0;
  ok=hookAddress(patcher,index,address,size,"__ZN18AppleHDAController23framebufferEventHandlerEPvP13IOFramebufferiS0_",reinterpret_cast<void *>(wrapFBEvent),orgFBEvent) && ok;
  ok=hookAddress(patcher,index,address,size,"__ZN18AppleHDAController19edidIsValidForAudioEP6OSDatai",reinterpret_cast<void *>(wrapEdidValid),orgEdidValid) && ok;
+ fbGate=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18AppleHDAController20framebufferEventGateEPvP13IOFramebufferiS0_",address,size);
+ patcher.clearError();
  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIAudioControllerReady",ok);
  return ok;
 }
@@ -675,6 +994,8 @@ bool WEXHDMIAudio::processMain(KernelPatcher &patcher,size_t index,mach_vm_addre
  if(!requested() || orgCGStart)return false;
  installDiscover(patcher,index,address,size);
  bool ok=discoverRec[0]==1;
+ if(installDPGuard(patcher,index,address,size))startKick(); // the replay relies on the guard
+ else ok=false;
  ok=hookAddress(patcher,index,address,size,"__ZN20AppleHDACodecGeneric5startEP9IOService",reinterpret_cast<void *>(wrapCGStart),orgCGStart) && ok;
  ok=hookAddress(patcher,index,address,size,"__ZN14AppleHDAEngine23performAudioEngineStartEv",reinterpret_cast<void *>(wrapEngPStart),orgEngPStart) && ok;
  IORegistryEntry::getRegistryRoot()->setProperty("WEXHDMIAudioMainReady",ok);
